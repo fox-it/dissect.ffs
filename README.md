@@ -1,7 +1,7 @@
 # dissect.ffs
 
-A Dissect module implementing a parser for the FFS file system, commonly used by BSD operating systems. For more
-information, please see [the documentation](https://docs.dissect.tools/en/latest/projects/dissect.ffs/index.html).
+A Dissect module implementing a parser for the FFS file system, commonly used by BSD operating systems, and the UFS file
+system of Solaris. For more information, please see [the documentation](https://docs.dissect.tools/en/latest/projects/dissect.ffs/index.html).
 
 ## Requirements
 

@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING, BinaryIO
 from dissect.util import ts
 from dissect.util.stream import RunlistStream
 
-from dissect.ffs.c_ffs import c_ffs
+from dissect.ffs.c_ffs import c_ffs, c_ffs_endian
+from dissect.ffs.c_ufs import c_ufs, c_ufs_endian
 from dissect.ffs.exceptions import (
     Error,
     FileNotFoundError,
@@ -35,6 +36,18 @@ SBLOCKSEARCH = [
 
 
 class FFS:
+    """Fast File System, which is also called UFS.
+
+    Supported variants:
+        - UFS1 and UFS2 of BSD
+        - UFS of Solaris
+
+    Changes that are only in the log of Solaris UFS or in a journal are not applied.
+
+    Args:
+        fh: A file-like object of the volume with the filesystem.
+    """
+
     def __init__(self, fh: BinaryIO):
         self.fh = fh
 
@@ -47,14 +60,23 @@ class FFS:
         else:
             raise Error("Can't find FFS superblock")
 
-        if self.sb.fs_magic == c_ffs.FS_UFS1_MAGIC:
-            self.version = 1
-            self._inode_type = c_ffs.ufs1_dinode
-            self._addr_type = c_ffs.ufs1_daddr_t
+        self.version = 2 if self.sb.fs_magic == c_ffs.FS_UFS2_MAGIC else 1
+
+        # Solaris still uses the format of inodes and directories from before 4.4BSD
+        self.is_solaris = self.version == 1 and self.sb.fs_old_inodefmt != c_ffs.FS_44INODEFMT
+
+        # Everything is in the byte order of the system that created the filesystem
+        endian = self.sb.__cs__.endian
+        self._c_ffs = c_ffs_endian[endian]
+        self._addr_type = self._c_ffs.ufs1_daddr_t if self.version == 1 else self._c_ffs.ufs2_daddr_t
+        if self.is_solaris:
+            self._inode_cls = SolarisINode
+            self._inode_type = c_ufs_endian[endian].icommon
+            self._direct_type = c_ufs_endian[endian].direct
         else:
-            self.version = 2
-            self._inode_type = c_ffs.ufs2_dinode
-            self._addr_type = c_ffs.ufs2_daddr_t
+            self._inode_cls = INode
+            self._inode_type = self._c_ffs.ufs1_dinode if self.version == 1 else self._c_ffs.ufs2_dinode
+            self._direct_type = self._c_ffs.direct
 
         self.block_size = self.sb.fs_bsize
         self.fragment_size = self.sb.fs_fsize
@@ -71,12 +93,15 @@ class FFS:
     @staticmethod
     def read_sb(fh: BinaryIO, offset: int) -> c_ffs.fs:
         fh.seek(offset)
-        try:
-            sb = c_ffs.fs(fh)
-        except Exception:
+        buf = fh.read(len(c_ffs.fs))
+        if len(buf) != len(c_ffs.fs):
             return None
 
-        if sb.fs_magic not in (c_ffs.FS_UFS1_MAGIC, c_ffs.FS_UFS2_MAGIC):
+        for cs in c_ffs_endian.values():
+            sb = cs.fs(buf)
+            if sb.fs_magic in (c_ffs.FS_UFS1_MAGIC, c_ffs.FS_UFS2_MAGIC, c_ufs.MTB_UFS_MAGIC):
+                break
+        else:
             return None
 
         if sb.fs_ncg < 1 or not (c_ffs.MINBSIZE <= sb.fs_bsize <= c_ffs.MAXBSIZE) or sb.fs_sbsize > c_ffs.SBLOCKSIZE:
@@ -94,7 +119,7 @@ class FFS:
     def inode(
         self, inum: int, name: str | None = None, filetype: int | None = None, parent: INode | None = None
     ) -> INode:
-        return INode(self, inum, name, filetype, parent=parent)
+        return self._inode_cls(self, inum, name, filetype, parent=parent)
 
     def get(self, path: str | int, node: INode | None = None) -> INode:
         if isinstance(path, int):
@@ -108,7 +133,7 @@ class FFS:
             if not part:
                 continue
 
-            while node._type == stat.S_IFLNK and part_num < len(parts):
+            while node.is_symlink() and part_num < len(parts):
                 node = node.link_inode
 
             for entry in node.iterdir():
@@ -144,7 +169,7 @@ class CylinderGroup:
         self.offset = self.block * DEV_BSIZE
 
         fs.fh.seek(self.offset)
-        self.cg = c_ffs.cg(fs.fh)
+        self.cg = fs._c_ffs.cg(fs.fh)
         if self.cg.cg_magic != c_ffs.CG_MAGIC:
             raise Error("Invalid cylinder group magic")
 
@@ -196,11 +221,23 @@ class INode:
 
     @cached_property
     def type(self) -> int:
-        return self._type or stat.S_IFMT(self.inode.di_mode)
+        return self._type or stat.S_IFMT(self.mode)
 
     @cached_property
     def mode(self) -> int:
         return self.inode.di_mode
+
+    @cached_property
+    def nlink(self) -> int:
+        return self.inode.di_nlink
+
+    @cached_property
+    def uid(self) -> int:
+        return self.inode.di_uid
+
+    @cached_property
+    def gid(self) -> int:
+        return self.inode.di_gid
 
     @cached_property
     def atime(self) -> datetime:
@@ -278,19 +315,24 @@ class INode:
         offset = 0
 
         while offset < self.size - 8:
-            dirent = c_ffs.direct(buf)
+            dirent = self.fs._direct_type(buf)
             if dirent.d_reclen == 0:
                 log.critical("Zero-length directory entry in %s (offset 0x%x)", self, offset)
                 return
 
-            dname = buf.read(dirent.d_namlen).decode(errors="surrogateescape")
-            dtype = dirent.d_type << 12
-
-            yield self.fs.inode(dirent.d_ino, dname, dtype, parent=self)
+            # The first entry of a block still exists after it was removed, but without an inode
+            if dirent.d_ino != 0:
+                dname = buf.read(dirent.d_namlen).decode(errors="surrogateescape")
+                yield self.fs.inode(dirent.d_ino, dname, self._dirent_type(dirent), parent=self)
 
             # Can find slack entries if d_reclen > d_namlen (rounded to nearest 4 bytes)
             offset += dirent.d_reclen
             buf.seek(offset)
+
+    @staticmethod
+    def _dirent_type(dirent: c_ffs.direct) -> int | None:
+        """The file type of a directory entry, or ``None`` if only its inode has that."""
+        return dirent.d_type << 12
 
     def dataruns(self) -> list[tuple[int, int]]:
         # So this is a bit confusing.
@@ -324,14 +366,24 @@ class INode:
                     run_offset = block_num
                     run_size = 1
 
-            runs.append((run_offset, run_size * self.fs.sb.fs_frag))
+            runs.append((run_offset or None, run_size * self.fs.sb.fs_frag))
 
             self._runlist = runs
 
         return self._runlist
 
+    @cached_property
+    def _is_short_symlink(self) -> bool:
+        """Whether this is a symlink of which the target is stored in the inode."""
+        return self.is_symlink() and self.size < self.fs.sb.fs_maxsymlinklen
+
+    @cached_property
+    def _block_addresses(self) -> tuple[list[int], list[int]]:
+        """The addresses of the direct and the indirect blocks."""
+        return self.inode.di_db, self.inode.di_ib
+
     def open(self) -> io.BytesIO | RunlistStream:
-        if self.is_symlink() and self.size < self.fs.sb.fs_maxsymlinklen:
+        if self._is_short_symlink:
             # This is a bit hacky since we prefer to parse di_db and di_ib as arrays, rather than bytes
             # However, short symlinks store the link here
             buf = io.BytesIO()
@@ -349,14 +401,14 @@ class INode:
         num_blocks = (self.size + (self.fs.block_size - 1)) // self.fs.block_size
         num_direct_blocks = min(num_blocks, c_ffs.UFS_NDADDR)
 
-        blocks = self.inode.di_db[:num_direct_blocks]
+        direct_blocks, indirect_blocks = self._block_addresses
         num_blocks -= num_direct_blocks
 
-        yield from blocks
+        yield from direct_blocks[:num_direct_blocks]
 
         if num_blocks > 0:
             for level1 in range(c_ffs.UFS_NIADDR):
-                indirect_block = self.inode.di_ib[level1]
+                indirect_block = indirect_blocks[level1]
                 for block, level2 in self._walk_indirect(indirect_block, level1 + 1, num_blocks):
                     if level2 != 0:
                         continue
@@ -377,9 +429,76 @@ class INode:
             read_blocks = (num_blocks + blocks_per_nest - 1) // blocks_per_nest
             read_blocks = min(read_blocks, addresses_per_block)
 
+            if block == 0:
+                # There is no indirect block if none of the blocks that it refers to exist
+                yield from ((0, 0) for _ in range(min(num_blocks, max_level_blocks)))
+                return
+
             self.fs.fh.seek(fsbtodb(self.fs, block) * DEV_BSIZE)
             for addr in self.fs._addr_type[read_blocks](self.fs.fh):
                 yield from self._walk_indirect(addr, level - 1, num_blocks)
+
+
+class SolarisINode(INode):
+    """An inode of Solaris UFS."""
+
+    @cached_property
+    def size(self) -> int:
+        return self.inode.ic_lsize
+
+    @cached_property
+    def mode(self) -> int:
+        return self.inode.ic_smode
+
+    @cached_property
+    def nlink(self) -> int:
+        return self.inode.ic_nlink
+
+    @cached_property
+    def uid(self) -> int:
+        return self.inode.ic_uid if self.inode.ic_suid == c_ufs.UID_LONG else self.inode.ic_suid
+
+    @cached_property
+    def gid(self) -> int:
+        return self.inode.ic_gid if self.inode.ic_sgid == c_ufs.GID_LONG else self.inode.ic_sgid
+
+    @cached_property
+    def atime_ns(self) -> int:
+        return _timeval_to_ns(self.inode.ic_atime)
+
+    @cached_property
+    def mtime_ns(self) -> int:
+        return _timeval_to_ns(self.inode.ic_mtime)
+
+    @cached_property
+    def ctime_ns(self) -> int:
+        return _timeval_to_ns(self.inode.ic_ctime)
+
+    @cached_property
+    def nblocks(self) -> int:
+        return self.inode.ic_blocks
+
+    @staticmethod
+    def _dirent_type(dirent: c_ufs.direct) -> None:
+        return None
+
+    @cached_property
+    def _is_short_symlink(self) -> bool:
+        # Solaris only keeps the target in the inode while it is in memory
+        return False
+
+    @cached_property
+    def _block_addresses(self) -> tuple[list[int], list[int]]:
+        return self.inode.ic_db, self.inode.ic_ib
+
+    def _iter_blocks(self) -> Iterator[int]:
+        # Blocks that are allocated but not written yet have a negative address, and are read as zeroes
+        for block in super()._iter_blocks():
+            yield max(block, 0)
+
+
+def _timeval_to_ns(value: c_ufs.timeval32) -> int:
+    return value.tv_sec * 1_000_000_000 + value.tv_usec * 1000
 
 
 # Some useful C macros used by UFS/FFS converted to Python functions

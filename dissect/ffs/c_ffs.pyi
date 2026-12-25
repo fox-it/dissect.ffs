@@ -494,3 +494,4 @@ class _c_ffs(__cs__.cstruct):
 
 # Technically `c_ffs` is an instance of `_c_ffs`, but then we can't use it in type hints
 c_ffs: TypeAlias = _c_ffs
+c_ffs_endian: dict[str, _c_ffs]
