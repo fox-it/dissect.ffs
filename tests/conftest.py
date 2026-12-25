@@ -21,4 +21,14 @@ def gzip_file(filename: str) -> Iterator[BinaryIO]:
 
 @pytest.fixture
 def ffs_bin() -> Iterator[BinaryIO]:
-    yield from gzip_file("data/ffs.bin.gz")
+    yield from gzip_file("_data/ffs.bin.gz")
+
+
+@pytest.fixture
+def ffs_big_endian_bin() -> Iterator[BinaryIO]:
+    yield from gzip_file("_data/ffs_big_endian.bin.gz")
+
+
+@pytest.fixture
+def ufs_solaris_bin() -> Iterator[BinaryIO]:
+    yield from gzip_file("_data/ufs_solaris.bin.gz")

@@ -463,3 +463,4 @@ struct direct {
 """
 
 c_ffs = cstruct().load(ffs_def)
+c_ffs_endian = {"<": c_ffs, ">": cstruct(endian=">").load(ffs_def)}
